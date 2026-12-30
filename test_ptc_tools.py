@@ -30,6 +30,10 @@ def test_repo_ptc_blocks_secret_paths_and_escape(tmp_path: Path) -> None:
     for name in (".env", ".env.local", ".env-prod.json", ".env_local", "auth.json", "credentials.json", ".credentials.yaml",
                  "id_rsa", "id_rsa_backup.txt", "id_ed25519.pub", "bot-token.txt", "oauth_creds.json", ".netrc"):
         assert repo_ptc.is_forbidden_secret_path(tmp_path / name) is True, name
+    for name in (".env.example", ".env.sample", ".env.template"):
+        assert not repo_ptc.is_forbidden_secret_path(tmp_path / name)
+    for name in (".envProd.json", "id_rsa2", ".env.example.local"):
+        assert repo_ptc.is_forbidden_secret_path(tmp_path / name)
     assert repo_ptc.is_forbidden_secret_path(tmp_path / "safe.py") is False
     assert repo_ptc.is_forbidden_secret_path(tmp_path / "README.md") is False
 
@@ -142,6 +146,10 @@ def test_p0_01_search_blocks_junctions_and_cycles(tmp_path):
     hits = repo_ptc.search_workspace(root, "needle")["hits"]
     assert [hit["file"] for hit in hits] == ["safe.py"]
     assert not repo_ptc.search_workspace(folder_link, "needle")["hits"]
+    job = oc_batch.BatchJob("j", "glm-5.4", "s", folder_link / "new.md", "check", allowed_root=root)
+    with pytest.raises(PermissionError):
+        oc_batch._replace_output(job, "blocked")
+    assert not (outside / "new.md").exists()
     with pytest.raises(PermissionError):
         oc_batch.build_prompt_from_spec(
             {"prompt": "check", "context_files": [{"path": str(folder_link / "hidden.py")}]},
@@ -219,10 +227,37 @@ def test_p0_02_manifest_cannot_override_trusted_root_or_read_disallowed_extensio
             oc_batch.load_manifest(manifest, allowed_root=approved)
 
 
+def test_manifest_output_root(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    manifest = tmp_path / "jobs.json"
+
+    def load(output):
+        job = dict(job_id="j", model="glm-5.4", session_id="s", prompt="check", output_path=str(output))
+        manifest.write_text(json.dumps({"jobs": [job]}), encoding="utf-8")
+        return oc_batch.load_manifest(manifest, allowed_root=root)[0]
+
+    for path in ("../out.md", tmp_path / "out.md", "new/.envProd.json"):
+        with pytest.raises(PermissionError):
+            load(path)
+    job = load("new/out.md")
+    assert job.output_path == root / "new" / "out.md"
+    oc_batch._replace_output(job, "done")
+    assert job.output_path.read_bytes() == b"done\n"
+
+
+def test_no_redirects():
+    opener = oc_batch.urllib.request.build_opener(oc_batch._NoRedirectHandler)
+    handler = next(h for h in opener.handlers if isinstance(h, oc_batch.urllib.request.HTTPRedirectHandler))
+    assert handler.redirect_request(None, None, 302, "", {}, "https://example.org") is None
+
+
 # Synthetic test fixtures only: documentation-style dummy values (RFC 1918 ranges,
 # loopback, example.com). None of them refers to a real host, user, or credential.
 @pytest.mark.parametrize("value", [
     "user@example.com", "10.0.0.1", "172.16.1.2", "172.31.1.2",
+    "ghs_" + "x" * 36, "169.254.169.254", "100.64.0.1", "100.127.255.255",
+    "fc00::1", "fd12::2", "[FE80::1]", "febf::2",
     "192.168.1.10", "127.0.0.1", "Bearer dummy-token",
 ])
 def test_p0_02_new_outbound_patterns(value):
@@ -258,7 +293,7 @@ def test_new_02_email_scan_of_long_local_part_is_linear():
 def test_p0_03_failed_or_empty_stream_preserves_existing_output(tmp_path, monkeypatch, model, stream):
     output = tmp_path / "out.md"
     output.write_bytes(b"original")
-    monkeypatch.setattr(oc_batch.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(stream))
+    monkeypatch.setattr(oc_batch.urllib.request.OpenerDirector, "open", lambda *a, **kw: io.BytesIO(stream))
     job = oc_batch.BatchJob("job", model, "session", output, "safe")
     assert not oc_batch.run_single_job(job, "fixture")["ok"]
     assert output.read_bytes() == b"original"
@@ -274,7 +309,7 @@ def test_p0_03_openai_done_without_success_does_not_publish(tmp_path, monkeypatc
     event = {"choices": [{"delta": {}, "finish_reason": reason}]}
     response = (b'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n'
                 + f"data: {json.dumps(event)}\ndata: [DONE]\n".encode())
-    monkeypatch.setattr(oc_batch.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(response))
+    monkeypatch.setattr(oc_batch.urllib.request.OpenerDirector, "open", lambda *a, **kw: io.BytesIO(response))
     job = oc_batch.BatchJob("job", "glm-5.4", "session", output, "safe")
     assert not oc_batch.run_single_job(job, "fixture")["ok"]
     if existing:
@@ -287,7 +322,7 @@ def test_p0_03_successful_append_uses_atomic_replace(tmp_path, monkeypatch):
     output = tmp_path / "out.md"
     output.write_bytes(b"original")
     response = b'data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\ndata: [DONE]\n'
-    monkeypatch.setattr(oc_batch.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(response))
+    monkeypatch.setattr(oc_batch.urllib.request.OpenerDirector, "open", lambda *a, **kw: io.BytesIO(response))
     job = oc_batch.BatchJob("job", "glm-5.4", "session", output, "safe", append=True)
     replace = Path.replace
 

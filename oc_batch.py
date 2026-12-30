@@ -29,7 +29,7 @@ ANTHROPIC_MODELS = frozenset({"qwen4-max", "minimax-m4"})
 OPENAI_MODELS = frozenset({"deepseek-v4.1-flash", "glm-5.4", "glm-5.3-flash"})
 ANTHROPIC_URL = "https://opencode.ai/inference/go/anthropic/v1/messages"
 OPENAI_URL = "https://opencode.ai/inference/go/openai/v1/chat/completions"
-USER_AGENT = "antigravity-coding-agent/1.0"
+USER_AGENT = "ptc-agent-tools/1.0"
 CONTEXT_TEXT_EXTENSIONS = frozenset({
     ".md", ".txt", ".py", ".json", ".yaml", ".yml", ".toml", ".csv",
     ".ini", ".cfg", ".xml", ".ps1", ".sh", ".js", ".ts", ".rs",
@@ -42,15 +42,17 @@ _EMAIL_LOCAL = r"[\w.!#$%&'*+/=?^`{|}~-]"
 # These are detection regexes only; they contain no real host or credential data.
 OUTBOUND_SECRET_PATTERNS = (
     ("api_key_sk", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
-    ("github_pat", re.compile(r"\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{20,}\b")),
+    ("github_pat", re.compile(r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}\b")),
     ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("private_key_block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("email", re.compile(rf"(?<!{_EMAIL_LOCAL}){_EMAIL_LOCAL}+@(?:[\w-]+\.)+[\w-]+")),
     ("private_ipv4", re.compile(
         r"(?<![\d.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
         r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+        r"169\.254\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|"
         r"192\.168\.\d{1,3}\.\d{1,3}|127\.0\.0\.1)(?!\d|\.\d)"
     )),
+    ("private_ipv6", re.compile(r"(?i)\b(?:(?:fc|fd)[0-9a-f]{2}:|fe[89ab][0-9a-f]:)")),
     ("bearer", re.compile(r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]+")),
 )
 
@@ -70,6 +72,7 @@ class BatchJob:
     reasoning_effort: str | None = None
     timeout_sec: int = 240
     append: bool = False
+    allowed_root: Path | None = None
 
 
 def assert_no_outbound_secrets(text: str) -> None:
@@ -175,6 +178,8 @@ def _iter_readline(resp: Any):
 
 def _replace_output(job: BatchJob, text: str) -> int:
     target = job.output_path
+    if job.allowed_root is not None:
+        target = _ensure_safe_path(job.allowed_root, str(target), allow_missing=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     if job.append and target.exists():
         previous = target.read_text(encoding="utf-8-sig")
@@ -192,6 +197,11 @@ def _replace_output(job: BatchJob, text: str) -> int:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return len(data)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def run_single_job(job: BatchJob, api_key: str) -> dict[str, Any]:
@@ -241,7 +251,8 @@ def run_single_job(job: BatchJob, api_key: str) -> dict[str, Any]:
         url, data=json.dumps(payload).encode("utf-8"), method="POST", headers=headers
     )
     try:
-        with urllib.request.urlopen(req, timeout=job.timeout_sec) as resp:
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        with opener.open(req, timeout=job.timeout_sec) as resp:
             text, usage = parser(_iter_readline(resp))
         if not text:
             raise ValueError("Provider returned an empty response")
@@ -277,11 +288,16 @@ def run_single_job(job: BatchJob, api_key: str) -> dict[str, Any]:
 
 def load_manifest(path: Path, *, allowed_root: Path | None = None) -> list[BatchJob]:
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    allowed_root = Path(allowed_root) if allowed_root is not None else Path.cwd()
+    if allowed_root is not None:
+        allowed_root = Path(allowed_root).absolute()
     destinations = set()
     file_ids = set()
     for item in raw["jobs"]:
-        output = Path(item["output_path"]).resolve()
+        if allowed_root is not None:
+            output = _ensure_safe_path(allowed_root, item["output_path"], allow_missing=True)
+            item["output_path"] = output
+        else:
+            output = Path(item["output_path"]).resolve()
         try:
             info = output.stat()
             file_id = (info.st_dev, info.st_ino) if info.st_ino else None
@@ -300,6 +316,7 @@ def load_manifest(path: Path, *, allowed_root: Path | None = None) -> list[Batch
                 model=item["model"],
                 session_id=item["session_id"],
                 output_path=Path(item["output_path"]),
+                allowed_root=allowed_root,
                 prompt=build_prompt_from_spec(item, allowed_root=allowed_root),
                 max_tokens=int(item.get("max_tokens", 32768)),
                 reasoning_effort=item.get("reasoning_effort"),
@@ -313,7 +330,7 @@ def load_manifest(path: Path, *, allowed_root: Path | None = None) -> list[Batch
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Parallel OpenCode Go streaming batch runner")
     parser.add_argument("manifest", help="Path to JSON batch manifest")
-    parser.add_argument("--allowed-root", type=Path, help="Context file root (default: current directory)")
+    parser.add_argument("--allowed-root", type=Path, help="Restrict context and output files to this root")
     parser.add_argument("--workers", type=int, default=4, help="Max concurrent jobs")
     parser.add_argument("--dry-run", action="store_true", help="Validate manifest & secrets only")
     args = parser.parse_args(argv)

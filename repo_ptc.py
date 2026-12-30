@@ -22,12 +22,12 @@ from typing import Any
 # Generic secret/credential filename denylist. Extend it for your own project
 # (e.g. add files that hold API keys or login passwords in plain text).
 SECRET_FILENAME_PATTERNS = (
-    re.compile(r"(?i)^\.env($|[._-].*)"),                  # .env, .env.local, ...
+    re.compile(r"(?i)^\.env(?!(?:\.(?:example|sample|template))$).*"),
     re.compile(r"(?i)^auth\.json$"),
     re.compile(r"(?i)^\.?credentials?(\..+)?$"),        # credentials.json, .credentials.yaml
     re.compile(r"(?i).*token.*\.txt$"),                 # token.txt, bot-token.txt
     re.compile(r"(?i).*\.(pem|key|p12|pfx|keystore|jks)$"),
-    re.compile(r"(?i)^id_(rsa|dsa|ecdsa|ed25519)([._-].*)?$"),
+    re.compile(r"(?i)^id_(?:rsa|dsa|ecdsa|ed25519).*"),
     re.compile(r"(?i)^\.(netrc|pgpass|npmrc|pypirc)$"),
     re.compile(r"(?i)^(oauth_creds|google_accounts|service[-_]account.*)\.json$"),
     re.compile(r"(?i).*secret.*|.*credential.*|.*private.*key.*"),
@@ -51,7 +51,7 @@ def is_forbidden_secret_path(path: Path) -> bool:
     return False
 
 
-def _ensure_safe_path(root: Path, rel_or_abs: str) -> Path:
+def _ensure_safe_path(root: Path, rel_or_abs: str, *, allow_missing: bool = False) -> Path:
     p = Path(rel_or_abs)
     root = root.absolute()
     target = p if p.is_absolute() else root / p
@@ -66,13 +66,18 @@ def _ensure_safe_path(root: Path, rel_or_abs: str) -> Path:
     _checked_stat(current, check_secret=False)
     for part in relative.parts:
         current /= part
-        _checked_stat(current)
-    resolved = target.resolve(strict=True)
+        try:
+            _checked_stat(current)
+        except FileNotFoundError:
+            if not allow_missing:
+                raise
+    resolved = target.resolve(strict=not allow_missing)
     try:
         resolved.relative_to(root.resolve(strict=True))
     except ValueError as exc:
         raise PermissionError("Path escapes workspace root") from exc
-    _checked_stat(resolved, check_secret=bool(relative.parts))
+    if not allow_missing or resolved.exists():
+        _checked_stat(resolved, check_secret=bool(relative.parts))
     return resolved
 
 
