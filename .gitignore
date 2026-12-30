@@ -1,0 +1,37 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
+
+# Caches / build output
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+dist/
+build/
+.tmp/
+
+# Logs / backups
+*.log
+logs/
+*.bak
+*.bak-*
+
+# Local configuration and secrets (never commit)
+.env
+.env.*
+!.env.example
+auth.json
+*credentials*
+*token*.txt
+*.pem
+*.key
+id_rsa*
+*.local.json
